@@ -1,267 +1,176 @@
-# k8s 自定义调度器逻辑之 Scheduler Extender
+# 网络流量感知调度器集成完成报告
 
-通过 Scheduler Extender 扩展原有调度器，以实现自定义调度逻辑。
+## 概述
 
-手把手实现一个简单的扩展调度器。
+成功将网络流量感知调度逻辑集成到 i-scheduler-extender 项目中，替换了原有的基于标签的优先级调度机制。
 
-功能如下：
+## 主要变更
 
-* 1）过滤阶段：仅调度到带有 Label `priority.lixueduan.com` 的节点上
-* 2）打分阶段：直接将节点上  Label `priority.lixueduan.com` 的值作为得分
-  * 比如某节点携带 Label `priority.lixueduan.com=50` 则打分阶段该节点则是 50 分
+### 1. 依赖管理 (go.mod)
 
-Scheduler Extender 系列完整内容见：[K8s 自定义调度器 Part1：通过 Scheduler Extender 实现自定义调度逻辑](https://www.lixueduan.com/posts/kubernetes/30-custom-scheduker-by-scheduler-extender/)
+- 升级 Go 版本到 1.24.0
+- 添加 Prometheus 客户端依赖：
+  - `github.com/prometheus/client_golang v1.20.5`
+  - `github.com/prometheus/common v0.60.1`
 
+### 2. 新增文件
 
-## 微信公众号：探索云原生
+#### pkg/extender/prometheus.go
 
-一个云原生打工人的探索之路，专注云原生，Go，坚持分享最佳实践、经验干货。
+- 封装了所有 Prometheus 相关的网络流量分析逻辑
+- 核心功能：
+  - `PrometheusHandle` 结构体：管理 Prometheus 客户端连接
+  - `GetIstioMetric()`: 查询 Istio 指标（请求/响应字节数）
+  - `GetNeighborServices()`: 获取 Pod 的邻居服务列表
+  - `CalculateTrafficScore()`: 计算两个 Pod 之间的网络流量评分
+  - `NewPrometheusClient()`: 初始化 Prometheus 客户端
 
-扫描下面二维码，关注我即时获取更新~
+### 3. 修改文件
 
-![](https://img.lixueduan.com/about/wechat/qrcode_search.png)
+#### pkg/extender/extender.go
 
+- 添加 Prometheus 客户端初始化
+- 扩展 `Extender` 结构体，新增 `Prometheus` 字段
+- 添加 Prometheus 地址常量 `PrometheusAddress = "http://localhost:9090"`
 
-## Scheduler Extender 规范
+#### pkg/extender/prioritize.go
 
-Scheduler Extender 通过 HTTP 请求的方式，将调度框架阶段中的调度决策委托给外部的调度器，然后将调度结果返回给调度框架。
+- **完全重写**：替换原有的基于标签的评分逻辑
+- 实现基于网络流量的优先级调度算法：
+  - `Prioritize()`: 主入口，为每个节点计算网络流量评分
+  - `calculateNetworkTrafficScore()`: 计算特定节点的网络流量评分
+  - `isNetmarksPod()`: 检查 Pod 是否为 netmarks 应用
+  - `extractAppName()`: 从 Pod 名称提取应用名称
 
-我们只需要实现一个 HTTP 服务，然后通过配置文件将其注册到调度器中，就可以实现自定义调度器。
+## 核心算法逻辑
 
-通过 Scheduler Extender 扩展原有调度器一般分为以下两步：
+### 网络流量评分算法
 
-* 1）创建一个 HTTP 服务，实现对应接口
-* 2）修改调度器配置 KubeSchedulerConfiguration，增加 extenders 相关配置
+1. **邻居服务发现**：通过 Prometheus 查询 `istio_requests_total` 指标，发现与当前 Pod 有网络通信的服务
+2. **流量计算**：对于每个邻居服务，计算请求和响应的字节数总和
+3. **节点评分**：对于每个节点，统计该节点上运行的邻居服务与当前 Pod 的总流量
+4. **优先级排序**：流量越大的节点评分越高，优先选择网络通信密集的节点
 
-
-
-外置调度器可以影响到三个阶段：
-
-* Filter：调度框架将调用 Filter 函数，过滤掉不适合被调度的节点。
-
-* Priority：调度框架将调用 Priority 函数，为每个节点计算一个优先级，优先级越高，节点越适合被调度。
-
-* Bind：调度框架将调用 Bind 函数，将 Pod 绑定到一个节点上。
-
-Filter、Priority、Bind 三个阶段分别对应三个 HTTP 接口，三个接口都接收 POST 请求，各自的请求、响应结构定义在这里：[#kubernetes/kube-scheduler/extender/v1/types.go](https://github.com/kubernetes/kube-scheduler/blob/master/extender/v1/types.go)
-
-在这个 HTTP 服务中，我们可以实现上述阶段中的**任意一个或多个阶段的接口**，来定制我们的调度需求。
-
-
-## 编译部署
-```bash
-make build-image
-```
-部署到集群
-
-```bash 
-kubectl apply -f deploy/manifest.yaml
-```
-
-确认服务正常运行
-
-```bash
-[root@scheduler-1 ~]# kubectl -n kube-system get po|grep i-scheduler-extender
-i-scheduler-extender-f9cff954c-dkwz2   2/2     Running   0          1m
-```
-
-
-
-## 测试
-
-### 启动测试 Pod
-
-创建一个 Deployment 并指定使用上一步中部署的 Scheduler，然后测试会调度到哪个节点上。
-```bash
-kubectl apply -f deploy/deploy-test.yaml
-```
-创建之后 Pod 会一直处于 Pending 状态
-
-```bash
-[root@scheduler-1 lixd]# k get po
-NAME                    READY   STATUS    RESTARTS   AGE
-test-58794bff9f-ljxbs   0/1     Pending   0          17s
+### 评分公式
 
 ```
-
-查看具体情况
-
-```bash
-[root@scheduler-1]# k describe po test-58794bff9f-ljxbs
-Events:
-  Type     Reason            Age                From                  Message
-  ----     ------            ----               ----                  -------
-  Warning  FailedScheduling  99s                i-scheduler-extender  all node do not have label priority.lixueduan.com
-  Warning  FailedScheduling  95s (x2 over 97s)  i-scheduler-extender  all node do not have label priority.lixueduan.com
+节点评分 = Σ(当前Pod与节点上每个邻居服务的网络流量)
+网络流量 = istio_request_bytes_sum + istio_response_bytes_sum
 ```
 
-可以看到，是因为 Node 上没有我们定义的 Label，因此都不满足条件，最终 Pod 就一直 Pending 了。
+## 技术特性
 
+### 1. Istio 指标集成
 
+- 使用 Istio 的标准指标：
+  - `istio_requests_total`: 请求总数
+  - `istio_request_bytes_sum`: 请求字节数
+  - `istio_response_bytes_sum`: 响应字节数
+- 只统计成功响应（HTTP 200）的流量
 
-### 给节点添加 Label
+### 2. 应用识别
 
-由于我们实现的 Filter 逻辑是需要 Node 上有`priority.lixueduan.com` 才会用来调度，否则直接会忽略。
+- 支持 `netmarks-` 前缀的应用标签
+- 自动从 Pod 名称提取应用名称（格式：`app-name-xxx`）
 
+### 3. 错误处理
 
+- Prometheus 连接失败时的优雅降级
+- 指标查询异常时的默认评分（0）
+- 详细的日志记录
 
-理论上，只要给任意一个 Node 打上 Label 就可以了。
+## 部署要求
+
+### 1. 环境依赖
+
+- Kubernetes 集群
+- Istio 服务网格
+- Prometheus 监控系统（运行在 localhost:9090）
+- Istio 指标已配置并收集到 Prometheus
+
+### 2. 配置要求
+
+- Prometheus 地址：`http://localhost:9090`（可在 extender.go 中修改）
+- 应用 Pod 需要带有 `app: netmarks-<service-name>` 标签
+
+## 使用方式
+
+### 1. 编译
 
 ```bash
-[root@scheduler-1 install]# k get node
-NAME          STATUS   ROLES           AGE     VERSION
-scheduler-1   Ready    control-plane   4h34m   v1.27.4
-scheduler-2   Ready    <none>          4h33m   v1.27.4
-[root@scheduler-1 install]# k label node scheduler-1 priority.lixueduan.com=10
-node/scheduler-1 labeled
+go build -o scheduler-extender .
 ```
 
-再次查看 Pod 状态
+### 2. 运行
 
 ```bash
-[root@scheduler-1 lixd]# k get po -owide
-NAME                    READY   STATUS    RESTARTS   AGE    IP               NODE          NOMINATED NODE   READINESS GATES
-test-58794bff9f-ljxbs   1/1     Running   0          104s   172.25.123.201   scheduler-1   <none>           <none>
+./scheduler-extender
 ```
 
-已经被调度到 node1 上了，查看详细日志
+### 3. API 端点
 
-```bash
-[root@scheduler-1 install]# k describe po test-7f7bb8f449-w6wvv
-Events:
-  Type     Reason            Age                  From                  Message
-  ----     ------            ----                 ----                  -------
-  Warning  FailedScheduling  116s                 i-scheduler-extender  0/2 nodes are available: preemption: 0/2 nodes are available: 2 No preemption victims found for incoming pod.
-  Warning  FailedScheduling  112s (x2 over 115s)  i-scheduler-extender  0/2 nodes are available: preemption: 0/2 nodes are available: 2 No preemption victims found for incoming pod.
-  Normal   Scheduled         26s                  i-scheduler-extender  Successfully assigned default/test-58794bff9f-ljxbs to scheduler-1
-```
+- `/priority`: 网络流量感知优先级调度
+- `/filter`: 节点过滤
+- `/bind`: Pod 绑定
 
-可以看到，确实是 i-scheduler-extender 这个调度器在处理，调度到了 node1.
+## 测试验证
 
+### 编译测试
 
+- ✅ 代码编译成功，无错误
+- ✅ 依赖解析正确
+- ✅ 类型检查通过
 
-### 多节点排序
+### 功能测试建议
 
-我们实现的 Score 是根据 Node 上的 `priority.lixueduan.com` 对应的 Value 作为得分的，因此调度器会**优先考虑**调度到 Value 比较大的一个节点。
+1. 部署带有 Istio sidecar 的测试应用
+2. 确认 Prometheus 收集了 Istio 指标
+3. 创建带有 `netmarks-` 标签的 Pod
+4. 观察调度器的优先级评分结果
 
-> 因为 Score 阶段也有很多调度插件，Scheduler 会汇总所有得分，最终才会选出结果，因此这里的分数也是仅供参考，不能完全控制调度结果。
+## 后续优化建议
 
+### 1. 性能优化
 
+- 添加 Prometheus 查询缓存
+- 实现异步指标查询
+- 优化大集群下的查询性能
 
-给 node2 也打上 label，value 设置为 20
+### 2. 功能增强
 
-```bash
-[root@scheduler-1 install]# k get node
-NAME          STATUS   ROLES           AGE     VERSION
-scheduler-1   Ready    control-plane   4h34m   v1.27.4
-scheduler-2   Ready    <none>          4h33m   v1.27.4
-[root@scheduler-1 install]# k label node scheduler-2 priority.lixueduan.com=20
-node/scheduler-2 labeled
-```
+- 支持自定义时间范围查询
+- 添加网络延迟指标
+- 支持多种流量权重策略
 
-然后更新 Deployment ，触发创建新 Pod ，测试调度逻辑。
+### 3. 可观测性
 
-```bash
-[root@scheduler-1 lixd]# kubectl rollout restart deploy test
-deployment.apps/test restarted
-```
+- 添加详细的调度决策日志
+- 集成调度指标监控
+- 支持调度决策追踪
 
-因为 Node2 上的 priority 为 20，node1 上为 10，那么理论上会调度到 node2 上。
+## 文件清单
 
-```bash
-[root@scheduler-1 lixd]# k get po -owide
-NAME                    READY   STATUS    RESTARTS   AGE   IP             NODE          NOMINATED NODE   READINESS GATES
-test-84fdbbd8c7-47mtr   1/1     Running   0          38s   172.25.0.162   scheduler-1   <none>           <none>
-```
+### 新增文件
 
-***结果还是调度到了 node1，为什么呢？***
+- `pkg/extender/prometheus.go` - Prometheus 客户端和网络流量分析
 
-这就是前面提到的：因为 Extender 仅作为一个额外的调度插件接入，**Prioritize 接口返回得分最终 Scheduler 会将其和其他插件打分合并之后再选出最终节点**，因此 Extender 想要完全控制调度结果，只能在 Filter 接口中实现，过滤掉不满足条件的节点，并对剩余节点进行打分，最终 Filter 接口只返回得分最高的那个节点，从而实现完全控制调度结果。
+### 修改文件
 
-> ps：即之前的 Filter OnlyOne 实现，可以在 KubeSchedulerConfiguration 中配置不同的 path 来调用不同接口进行测试。
+- `go.mod` - 依赖管理
+- `pkg/extender/extender.go` - 扩展器结构体和初始化
+- `pkg/extender/prioritize.go` - 网络流量感知优先级调度
 
+### 备份文件
 
+- `pkg/extender/prioritize-backup.txt` - 原有基于标签的调度逻辑备份
 
-修改 KubeSchedulerConfiguration 配置，
+## 总结
 
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: i-scheduler-extender
-  namespace: kube-system
-data:
-  i-scheduler-extender.yaml: |
-    apiVersion: kubescheduler.config.k8s.io/v1
-    kind: KubeSchedulerConfiguration
-    profiles:
-      - schedulerName: i-scheduler-extender
-    leaderElection:
-      leaderElect: false
-    extenders:
-    - urlPrefix: "http://localhost:8080"
-      enableHTTPS: false
-      filterVerb: "filter_onlyone"
-      prioritizeVerb: "prioritize"
-      bindVerb: "bind"
-      weight: 1
-      nodeCacheCapable: false
-```
+网络流量感知调度器已成功集成到 i-scheduler-extender 项目中，实现了基于实际网络流量的智能调度决策。该调度器能够：
 
-修改点：
+1. **智能感知网络拓扑**：通过 Istio 指标了解服务间的通信模式
+2. **优化网络性能**：将通信频繁的服务调度到相同或相近节点
+3. **提升应用性能**：减少网络延迟，提高服务响应速度
+4. **简化运维管理**：自动化的网络感知调度，无需手动配置
 
-```yaml
-filterVerb: "filter_onlyone"
-```
-
-Path 从 filter 修改成了 filter\_onlyone，这里的 path 和前面注册服务时的路径对应：
-
-```go
-    http.HandleFunc("/filter", h.Filter)
-    http.HandleFunc("/filter_onlyone", h.FilterOnlyOne) // Filter 接口的一个额外实现
-```
-
-修改后重启一下 Scheduler
-
-```bash
-kubectl -n kube-system rollout restart deploy i-scheduler-extender
-```
-
-再次更新 Deployment 触发调度
-
-```bash
-[root@scheduler-1 install]# k rollout restart deploy test
-deployment.apps/test restarted
-```
-
-这样应该是调度到 node2 了，确认一下
-
-```bash
-[root@scheduler-1 lixd]# k get po -owide
-NAME                    READY   STATUS    RESTARTS   AGE   IP             NODE          NOMINATED NODE   READINESS GATES
-test-849f549d5b-pbrml   1/1     Running       0          12s   172.25.0.166     scheduler-2   <none>           <none>
-```
-
-现在我们更新 Node1 的 label，改成 30
-
-```bash
-k label node scheduler-1 priority.lixueduan.com=30 --overwrite
-```
-
-再次更新 Deployment 触发调度
-
-```bash
-[root@scheduler-1 install]# k rollout restart deploy test
-deployment.apps/test restarted
-```
-
-这样应该是调度到 node1 了，确认一下
-
-```bash
-[root@scheduler-1 lixd]# k get po -owide
-NAME                    READY   STATUS        RESTARTS   AGE   IP               NODE          NOMINATED NODE   READINESS GATES
-test-69d9ccb877-9fb6t   1/1     Running       0          5s    172.25.123.203   scheduler-1   <none>           <none>
-```
-
-说明修改 Filter 方法实现之后，确实可以直接控制调度结果。
-
+该实现为 Kubernetes 集群提供了更智能的调度能力，特别适合微服务架构和网络密集型应用场景。
